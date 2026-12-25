@@ -1,0 +1,38 @@
+# Paquete de Home Assistant: control ECP + apagado real por enchufe.
+roku:
+  - host: 192.168.XXX.XXX
+    name: Roku 22
+
+script:
+  roku_apagar:
+    alias: Apagar Roku de verdad
+    sequence:
+      - action: media_player.turn_off
+        target: { entity_id: media_player.roku_22 }
+      - delay: "00:00:05"
+      - action: switch.turn_off
+        target: { entity_id: switch.enchufe_roku }
+
+  roku_encender:
+    alias: Encender Roku
+    sequence:
+      - action: switch.turn_on
+        target: { entity_id: switch.enchufe_roku }
+      - delay: "00:00:25"
+      - action: remote.send_command
+        target: { entity_id: remote.roku_22 }
+        data: { command: Home }
+
+automation:
+  - alias: Ahorro nocturno Roku
+    triggers:
+      - trigger: time
+        at: "02:30:00"
+    conditions:
+      - condition: state
+        entity_id: media_player.roku_22
+        state: idle
+        for: "00:30:00"
+    actions:
+      - action: script.turn_on
+        target: { entity_id: script.roku_apagar }

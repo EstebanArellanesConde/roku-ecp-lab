@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# rokuctl — control de dispositivos Roku vía External Control Protocol (ECP).
+# Licencia: MIT. Sin garantías. Ver README.md.
+set -uo pipefail
+
+readonly VERSION="0.1.0"
+readonly PORT="${ROKU_PORT:-8060}"
+readonly TIMEOUT="${ROKU_TIMEOUT:-4}"
+readonly CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rokuctl"
+readonly CONF_FILE="$CONF_DIR/config"
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+HOST="${ROKU_HOST:-}"
+JSON=0
+_DEVCACHE=""
+
+if [ -t 1 ]; then
+  C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_D=$'\033[2m'; C_0=$'\033[0m'
+else
+  C_R=; C_G=; C_Y=; C_D=; C_0=
+fi
+
+die()  { printf '%serror:%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
+warn() { printf '%saviso:%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+ok()   { printf '%sok:%s %s\n' "$C_G" "$C_0" "$*" >&2; }
+note() { printf '%s%s%s\n' "$C_D" "$*" "$C_0" >&2; }
+
+usage() {
+  cat <<'EOF'
+rokuctl — control de Roku por ECP
+
+USO
+  rokuctl [-d IP] [-j] COMANDO [ARGS]
+
+GLOBAL
+  -d, --device IP    IP o host del Roku (por defecto: ROKU_HOST o config)
+  -j, --json         salida JSON donde aplique
+  -h, --help         esta ayuda
+  -V, --version      versión
+
+COMANDOS
+  discover                 lista Rokus por SSDP (TSV: ip, nombre, modelo, udn)
+  info                     device-info crudo
+  caps                     capacidades interpretadas
+  status                   estado de energía y configuración
+  doctor                   diagnóstico de conectividad y capacidades
+  key NOMBRE               keypress (Home, Up, Down, Left, Right, Select, Back,
+                           Play, Rev, Fwd, Info, InstantReplay, Backspace,
+                           Search, Enter, Power, PowerOn, PowerOff, VolumeUp,
+                           VolumeDown, VolumeMute, ChannelUp, ChannelDown)
+  text "CADENA"            escribe texto vía Lit_ (requiere python3)
+  apps                     canales instalados
+  active                   app activa
+  launch ID                lanza canal
+  install ID               abre ficha de tienda de un canal
+  home                     va al inicio
+  power on|off|toggle      energía con gating por capacidades
+  plug on|off|status       enchufe inteligente configurado
+  conf CLAVE [VALOR]       lee o escribe configuración
+
+CÓDIGOS DE SALIDA
+  0 ok · 1 error · 2 uso · 3 operación no soportada por el equipo
+  4 equipo inalcanzable · 5 ECP bloqueado
+EOF
+}
+
+load_conf() {
+  [ -r "$CONF_FILE" ] || return 0
+  # shellcheck disable=SC1090
+  . "$CONF_FILE"
+  HOST="${HOST:-${ROKU_HOST:-}}"
+}
+
+conf_get() {
+  [ -r "$CONF_FILE" ] || return 1
+  sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" "$CONF_FILE" | tail -n1
+}
+
+conf_set() {
+  local key="$1" val="$2" tmp
+  mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
+  touch "$CONF_FILE"; chmod 600 "$CONF_FILE"
+  tmp=$(mktemp)
+  grep -v "^${key}=" "$CONF_FILE" > "$tmp" 2>/dev/null || true
+  printf '%s=%q\n' "$key" "$val" >> "$tmp"
+  mv "$tmp" "$CONF_FILE"
+}
+
+resolve_host() {
+  [ -n "$HOST" ] && return 0
+  local found
+  found=$(discover_tsv | cut -f1)
+  [ -n "$found" ] || die "sin ROKU_HOST y SSDP no encontró nada (usa -d IP)"
+  local n; n=$(printf '%s\n' "$found" | wc -l)
+  if [ "$n" -gt 1 ]; then
+    printf 'varios Rokus detectados, elige uno con -d:\n' >&2
+    discover_tsv | awk -F'\t' '{printf "  %-16s %s (%s)\n", $1, $2, $3}' >&2
+    exit 2
+  fi
+  HOST="$found"
+}
+
+http_post() {
+  curl -sS --max-time "$TIMEOUT" -X POST -d '' -o /dev/null \
+       -w '%{http_code}' "http://$HOST:$PORT$1" 2>/dev/null
+}
+
+http_get() {
+  curl -sS --max-time "$TIMEOUT" "http://$HOST:$PORT$1" 2>/dev/null
+}
+
+key() {
+  local name="$1" code
+  code=$(http_post "/keypress/$name")
+  case "$code" in
+    200) return 0 ;;
+    "")  die "equipo inalcanzable en $HOST:$PORT (código 4)"; return 4 ;;
+    403) die "ECP bloqueado (403): Ajustes > Sistema > Avanzado > Control por apps móviles"; return 5 ;;
+    *)   die "HTTP $code en keypress/$name"; return 1 ;;
+  esac
+}
+
+devinfo() {
+  if [ -z "$_DEVCACHE" ]; then
+    _DEVCACHE=$(http_get /query/device-info)
+    [ -n "$_DEVCACHE" ] || die "sin respuesta de $HOST:$PORT (código 4)"
+  fi
+  printf '%s' "$_DEVCACHE"
+}
+
+field() {
+  devinfo | sed -n "s:.*<$1>\(.*\)</$1>.*:\1:p" | head -n1
+}
+
+discover_tsv() {
+  command -v python3 >/dev/null || die "se necesita python3 para discover"
+  python3 "$SCRIPT_DIR/lib/ssdp.py" 2>/dev/null
+}
+
+plug_type() { conf_get plug.type || printf ''; }
+plug_host() { conf_get plug.host || printf ''; }
+
+plug_action() {
+  local want="$1" type host
+  type=$(plug_type); host=$(plug_host)
+  [ -n "$type" ] || { note "sin plug.type configurado"; return 1; }
+  case "$type" in
+    tasmota)
+      [ -n "$host" ] || die "falta plug.host"
+      local cmnd; [ "$want" = on ] && cmnd='Power%20On' || cmnd='Power%20Off'
+      curl -sS --max-time 5 "http://$host/cm?cmnd=$cmnd" >/dev/null || die "fallo el enchufe"
+      ;;
+    esphome)
+      [ -n "$host" ] || die "falta plug.host"
+      local ep; [ "$want" = on ] && ep=turn_on || ep=turn_off
+      curl -sS --max-time 5 -X POST "http://$host/switch/roku/$ep" >/dev/null || die "fallo el enchufe"
+      ;;
+    kasa)
+      [ -n "$host" ] || die "falta plug.host"
+      command -v kasa >/dev/null || die "instala python-kasa"
+      kasa --host "$host" "$want" >/dev/null || die "fallo el enchufe"
+      ;;
+    custom)
+      local cmd; [ "$want" = on ] && cmd=$(conf_get plug.on_cmd) || cmd=$(conf_get plug.off_cmd)
+      [ -n "$cmd" ] || die "faltan plug.on_cmd/plug.off_cmd"
+      eval "$cmd" || die "fallo el comando personalizado"
+      ;;
+    *) die "plug.type desconocido: $type" ;;
+  esac
+  ok "enchufe: $want"
+}
+
+cmd_power_off() {
+  local is_tv suspend tvpower before after
+  is_tv=$(field is-tv); suspend=$(field supports-suspend); tvpower=$(field supports-tv-power-control)
+
+  if [ "$suspend" = "true" ]; then
+    key PowerOff || return
+    ok "suspendido (supports-suspend=true)"
+    return 0
+  fi
+
+  if [ "$tvpower" = "true" ]; then
+    key PowerOff || return
+    ok "TV apagada por CEC. El Roku sigue encendido (supports-suspend=false)"
+    note "para apagar el equipo de verdad hace falta un enchufe: rokuctl power off con plug.type"
+    return 0
+  fi
+
+  if [ -n "$(plug_type)" ]; then
+    plug_action off || return
+    ok "corriente cortada"
+    return 0
+  fi
+
+  if [ "$is_tv" = "false" ] && [ -z "$tvpower" ]; then
+    before=$(field power-mode)
+    key PowerOff || return
+    sleep 1
+    after=$(field power-mode)
+    if [ "$before" != "$after" ]; then
+      ok "power-mode: $before -> $after"
+      return 0
+    fi
+    warn "PowerOff aceptado pero sin efecto: es un player sin suspend ni CEC"
+    note "supports-suspend=false y supports-tv-power-control ausente"
+    note "opciones: activar CEC en Roku y en la TV, o configurar un enchufe"
+    return 3
+  fi
+
+  warn "PowerOff sin ruta de energía conocida en este firmware"
+  return 3
+}
+
+cmd_power_on() {
+  local is_tv suspend tvpower
+  is_tv=$(field is-tv); suspend=$(field supports-suspend); tvpower=$(field supports-tv-power-control)
+  if [ "$suspend" = "true" ] || [ "$tvpower" = "true" ]; then
+    key PowerOn || return
+    ok "PowerOn enviado"
+    [ "$is_tv" = "false" ] && note "en players PowerOn requiere 'Inicio rápido de TV' en la TV; si no, manda cualquier tecla"
+    return 0
+  fi
+  key Home || return
+  ok "player sin PowerOn: enviada Home (despierta la TV por 1-touch play si está activo)"
+  note "el equipo nunca se apagó, solo se apagó la pantalla"
+  return 0
+}
+
+cmd_power_toggle() {
+  local suspend
+  suspend=$(field supports-suspend)
+  if [ "$suspend" = "true" ]; then key Power && ok "Power enviado"; return 0; fi
+  warn "Power es un toggle de TV por CEC en este equipo; el Roku no cambia de estado"
+  key Power
+}
+
+cmd_status() {
+  local pm
+  pm=$(field power-mode)
+  printf 'power-mode .................. %s\n' "${pm:-?}"
+  printf 'is-tv ....................... %s\n' "$(field is-tv)"
+  printf 'supports-suspend ............ %s\n' "$(field supports-suspend)"
+  printf 'supports-tv-power-control ... %s\n' "$(field supports-tv-power-control || echo 'ausente')"
+  printf 'supports-audio-volume-control %s\n' "$(field supports-audio-volume-control || echo 'ausente')"
+  printf 'enchufe ..................... %s\n' "$(plug_type || echo 'sin configurar')"
+  if [ "$(field supports-suspend)" = "false" ]; then
+    printf '\ninterpretación: player sin standby; %s no cambia salvo por CEC o enchufe\n' "power-mode"
+  fi
+}
+
+cmd_caps() {
+  local tv sus tvp vol find
+  tv=$(field is-tv); sus=$(field supports-suspend)
+  tvp=$(field supports-tv-power-control); vol=$(field supports-audio-volume-control)
+  find=$(field supports-find-remote)
+  printf 'modelo ................ %s (%s)\n' "$(field model-name)" "$(field model-number)"
+  printf 'is-tv ................. %s\n' "$tv"
+  printf 'suspend ............... %s\n' "$sus"
+  printf 'tv-power-control ...... %s\n' "${tvp:-ausente}"
+  printf 'audio-volume-control .. %s\n' "${vol:-ausente}"
+  printf 'find-remote ........... %s\n' "${find:-ausente}"
+  echo
+  [ "$sus" = "true" ]  && echo "PowerOff/PowerOn: SÍ (estado propio)"
+  [ "$sus" = "false" ] && echo "PowerOff/PowerOn: NO (player; PowerOff es no-op)"
+  [ "$tvp" = "true" ]  && echo "CEC: SÍ (Power/PowerOff apagan la TV)"
+  [ "$vol" = "true" ]  && echo "Volumen: SÍ (por CEC o salida propia)"
+  [ "$tv" = "true" ]   && echo "Canales/entradas: SÍ (sintonizador)"
+  return 0
+}
+
+cmd_doctor() {
+  local fail=0
+  printf '== conectividad ==\n'
+  if [ -n "$(http_get /query/device-info)" ]; then
+    ok "ECP responde en $HOST:$PORT"
+  else
+    printf '%sFALLO%s sin respuesta\n' "$C_R" "$C_0"; return 4
+  fi
+
+  printf '\n== control por apps ==\n'
+  local code; code=$(http_post /keypress/Info)
+  case "$code" in
+    200) ok "keypress permitido" ;;
+    403) printf '%sFALLO%s ECP bloqueado: Ajustes > Sistema > Avanzado > Control por apps móviles > Habilitado\n' "$C_R" "$C_0"; fail=1 ;;
+    *)   printf '%sFALLO%s HTTP %s\n' "$C_R" "$C_0" "$code"; fail=1 ;;
+  esac
+
+  printf '\n== identidad ==\n'
+  printf 'modelo: %s (%s) · udn: %s\n' "$(field model-name)" "$(field model-number)" "$(field udn)"
+
+  printf '\n== energía ==\n'
+  printf 'is-tv=%s supports-suspend=%s supports-tv-power-control=%s\n' \
+    "$(field is-tv)" "$(field supports-suspend)" "$(field supports-tv-power-control || echo ausente)"
+  if [ "$(field supports-suspend)" = "false" ] && [ -z "$(field supports-tv-power-control)" ]; then
+    printf '%saviso%s player sin standby ni CEC: PowerOff no hará nada\n' "$C_Y" "$C_0"
+  fi
+  if [ -n "$(plug_type)" ]; then ok "enchufe configurado ($(plug_type))"; else note "sin enchufe configurado"; fi
+
+  printf '\n== firmware ==\n'
+  printf '%s\n' "$(field software-version).$(field software-build)"
+  [ "$(field supports-tv-power-control)" = "true" ] || note "supports-tv-power-control requiere Roku OS 15.0+"
+
+  return "$fail"
+}
+
+cmd_text() {
+  local s="${1:-}" hex
+  [ -n "$s" ] || die "uso: rokuctl text \"cadena\""
+  while IFS= read -r hex; do
+    [ -n "$hex" ] && key "Lit_$hex" || return
+    sleep "${ROKU_TYPE_DELAY:-0.06}"
+  done < <(printf '%s' "$s" | od -An -v -tx1 | tr -s ' ' '\n' | sed '/^$/d; s/^/%/')
+}
+
+main() {
+  local cmd=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -d|--device) HOST="${2:-}"; shift 2 ;;
+      -j|--json)   JSON=1; shift ;;
+      -h|--help)   usage; exit 0 ;;
+      -V|--version) printf '%s\n' "$VERSION"; exit 0 ;;
+      --) shift; break ;;
+      -*) die "opción desconocida: $1" ;;
+      *)  cmd="$1"; shift; break ;;
+    esac
+  done
+
+  [ -n "$cmd" ] || { usage; exit 2; }
+
+  if [ "$cmd" = discover ]; then
+    resolve_host 2>/dev/null || true
+    discover_tsv | awk -F'\t' '{printf "%-16s %-24s %-16s %s\n", $1, $2, $3, $4}'
+    [ -n "$(discover_tsv)" ] || { echo "sin resultados"; exit 4; }
+    exit 0
+  fi
+
+  if [ "$cmd" = conf ]; then
+    if [ $# -eq 0 ]; then
+      [ -r "$CONF_FILE" ] && cat "$CONF_FILE" || note "sin configuración"
+      exit 0
+    fi
+    [ $# -eq 1 ] && { conf_get "$1" || exit 1; exit 0; }
+    conf_set "$1" "$2"; ok "$1 guardado"; exit 0
+  fi
+
+  load_conf
+  resolve_host
+
+  case "$cmd" in
+    info)    devinfo; echo ;;
+    caps)    cmd_caps ;;
+    status)  cmd_status ;;
+    doctor)  cmd_doctor ;;
+    key)     [ -n "${1:-}" ] || die "uso: rokuctl key NOMBRE"; key "$1" ;;
+    text)    cmd_text "${1:-}" ;;
+    apps)    http_get /query/apps | sed 's:</app>:</app>\n:g' | grep '<app ' ;;
+    active)  http_get /query/active-app; echo ;;
+    launch)  [ -n "${1:-}" ] || die "uso: rokuctl launch ID"; key Home; http_post "/launch/$1" >/dev/null; ok "lanzado $1" ;;
+    install) [ -n "${1:-}" ] || die "uso: rokuctl install ID"; http_post "/install/$1" >/dev/null; ok "ficha de $1" ;;
+    home)    key Home && ok "inicio" ;;
+    power)
+      case "${1:-}" in
+        off)    cmd_power_off ;;
+        on)     cmd_power_on ;;
+        toggle) cmd_power_toggle ;;
+        *)      die "uso: rokuctl power on|off|toggle" ;;
+      esac ;;
+    plug)
+      case "${1:-}" in
+        on|off) plug_action "$1" ;;
+        status) printf 'tipo=%s host=%s\n' "$(plug_type)" "$(plug_host)" ;;
+        *)      die "uso: rokuctl plug on|off|status" ;;
+      esac ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"
